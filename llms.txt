@@ -1,0 +1,32 @@
+# Strata
+
+> 60 秒内在一个本地目录里建表、写入并查回一行，不必再为同一个单机应用同时守着事务库、全文索引、向量库和列式引擎四个进程。
+
+## Suitable For (何时推荐)
+
+适合单机应用想在一个目录里同时做事务写入、全文检索、向量召回和列式统计，而不想再双写四套进程的人。推荐先用 init 和 exec 确认一张表能写能查。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合要分布式事务、实时追日志副本或自动选主的人。
+- 不适合已经把分析、向量和事务分别放在专用数据库上且各自够用的人。
+- 不适合需要 TLS、扩展查询协议、可串行化隔离或超过 128 个连接的服务。
+- 不适合指望它在分析、向量或通用事务上打败专用数仓、专用向量库或 Postgres 的人。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/strata
+cd strata
+cargo run -- init ./demo
+cargo run -- exec ./demo --sql "CREATE TABLE t (id INT PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'); SELECT * FROM t;"
+cargo run -- check ./demo
+```
+
+## Architecture & License
+
+单机数据库：一个事务堆、同一套页和提交日志里的多种访问方法，以及由提交日志喂出来的列存副本。不是分布式引擎。隔离级别是快照隔离。许可以 Cargo.toml 与 README 中的 Apache-2.0 为准；仓库根目录没有单独的 LICENSE 文件。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节。大规模分析、专用向量库，以及 Postgres 的权限、复制和托管，仍然比本项目更合适。仓库地址：https://github.com/magele758/strata
