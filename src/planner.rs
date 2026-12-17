@@ -59,6 +59,50 @@ pub fn access_line(
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SelectionSplit {
+    /// The single knn / search / search_any atom, if the WHERE has one.
+    pub index_pred: Option<Expr>,
+    /// Remaining AND conjuncts. None when nothing remains.
+    pub residual: Option<Expr>,
+}
+
+pub fn split_selection(expr: &Expr) -> Result<SelectionSplit> {
+    let mut knn = Vec::new();
+    let mut search = Vec::new();
+    let mut rest = Vec::new();
+    for atom in flatten_and(expr) {
+        match index_atom(&atom).map(|(method, _)| method) {
+            Some(IndexMethod::Hnsw) => knn.push(atom),
+            Some(IndexMethod::Inverted) => search.push(atom),
+            Some(IndexMethod::Btree) | None => rest.push(atom),
+        }
+    }
+    if !knn.is_empty() && !search.is_empty() {
+        return Err(Error::Plan(
+            "knn and search cannot be combined in one WHERE".into(),
+        ));
+    }
+    if knn.len() > 1 {
+        return Err(Error::Plan("multiple knn predicates in one WHERE".into()));
+    }
+    if search.len() > 1 {
+        return Err(Error::Plan(
+            "multiple search predicates in one WHERE".into(),
+        ));
+    }
+    let index_pred = knn.pop().or_else(|| search.pop());
+    let residual = if index_pred.is_none() {
+        Some(expr.clone())
+    } else {
+        conjoin(rest)
+    };
+    Ok(SelectionSplit {
+        index_pred,
+        residual,
+    })
+}
+
 pub fn choose_access(
     store: &dyn Store,
     session: &Session,
@@ -67,7 +111,15 @@ pub fn choose_access(
     for_write: bool,
 ) -> Result<Access> {
     if let Some(expr) = selection {
-        if let Some(access) = index_access(store, table, expr)? {
+        let split = split_selection(expr)?;
+        if let Some(pred) = split.index_pred.as_ref() {
+            if let Some(access) = index_access(store, table, pred)? {
+                return Ok(access);
+            }
+            if index_atom(pred).is_some_and(|(method, _)| method == IndexMethod::Hnsw) {
+                return Ok(Access::Seq);
+            }
+        } else if let Some(access) = index_access(store, table, expr)? {
             return Ok(access);
         }
     }
@@ -84,29 +136,61 @@ pub fn choose_access(
     Ok(Access::Seq)
 }
 
+fn index_atom(expr: &Expr) -> Option<(IndexMethod, &Expr)> {
+    match expr {
+        Expr::Func { name, args } if name == "knn" && args.len() == 3 => {
+            Some((IndexMethod::Hnsw, &args[0]))
+        }
+        Expr::Func { name, args }
+            if (name == "search" || name == "search_any") && args.len() == 2 =>
+        {
+            Some((IndexMethod::Inverted, &args[0]))
+        }
+        _ => None,
+    }
+}
+
+fn flatten_and(expr: &Expr) -> Vec<Expr> {
+    match expr {
+        Expr::Binary {
+            op: crate::ast::BinOp::And,
+            left,
+            right,
+        } => {
+            let mut atoms = flatten_and(left);
+            atoms.extend(flatten_and(right));
+            atoms
+        }
+        other => vec![other.clone()],
+    }
+}
+
+fn conjoin(atoms: Vec<Expr>) -> Option<Expr> {
+    let mut atoms = atoms.into_iter();
+    let mut acc = atoms.next()?;
+    for right in atoms {
+        acc = Expr::Binary {
+            op: crate::ast::BinOp::And,
+            left: Box::new(acc),
+            right: Box::new(right),
+        };
+    }
+    Some(acc)
+}
+
 fn index_access(store: &dyn Store, table: &str, expr: &Expr) -> Result<Option<Access>> {
+    if let Some((method, col_expr)) = index_atom(expr) {
+        let col = column_name(col_expr)?;
+        let found = store.indexes(table)?.into_iter().find(|i| {
+            i.method == method && i.columns.iter().any(|c| c == &col)
+        });
+        return Ok(found.map(|i| Access::Index {
+            name: i.name,
+            method: i.method,
+        }));
+    }
     let indexes = store.indexes(table)?;
     match expr {
-        Expr::Func { name, args } if name == "search" && args.len() == 2 => {
-            let col = column_name(&args[0])?;
-            let found = indexes.into_iter().find(|i| {
-                i.method == IndexMethod::Inverted && i.columns.iter().any(|c| c == &col)
-            });
-            Ok(found.map(|i| Access::Index {
-                name: i.name,
-                method: i.method,
-            }))
-        }
-        Expr::Func { name, args } if name == "knn" && args.len() == 3 => {
-            let col = column_name(&args[0])?;
-            let found = indexes.into_iter().find(|i| {
-                i.method == IndexMethod::Hnsw && i.columns.iter().any(|c| c == &col)
-            });
-            Ok(found.map(|i| Access::Index {
-                name: i.name,
-                method: i.method,
-            }))
-        }
         Expr::Binary { op, left, right } if matches!(op, crate::ast::BinOp::Eq | crate::ast::BinOp::Gt | crate::ast::BinOp::Ge | crate::ast::BinOp::Lt | crate::ast::BinOp::Le)
         => {
             let (col, _) = column_and_literal(left, right);

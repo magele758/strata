@@ -331,28 +331,59 @@ fn load_table(
     let def = table_def(store, table)?;
     let snapshot = session.snapshot_ts;
     let own = session.txn_id;
+    let (index_pred, residual) = if let Some(expr) = selection {
+        let split = planner::split_selection(expr)?;
+        (split.index_pred, split.residual)
+    } else {
+        (None, None)
+    };
     let access = planner::choose_access(store, session, &def.name, selection, for_write)?;
     let rows = match &access {
         Access::Index { name, method } => match method {
             IndexMethod::Inverted => {
-                let query = literal_text(&func_arg(selection, 1)?)?;
-                store
-                    .search_text(&def.name, name, &query, snapshot, own)?
-                    .into_iter()
-                    .map(|(row, _)| row)
-                    .collect()
+                let pred = index_pred
+                    .as_ref()
+                    .ok_or_else(|| Error::Plan("expected a function predicate".into()))?;
+                let query = literal_text(func_arg(pred, 1)?)?;
+                let any = matches!(pred, Expr::Func { name, .. } if name == "search_any");
+                let hits = store.search_text(&def.name, name, &query, snapshot, own, any)?;
+                let mut kept = Vec::new();
+                for (row, _) in hits {
+                    if let Some(expr) = residual.as_ref() {
+                        if !eval_bool(expr, &row_to_rec(&def.name, &def.columns, &row))? {
+                            continue;
+                        }
+                    }
+                    kept.push(row);
+                }
+                kept
             }
             IndexMethod::Hnsw => {
-                let vector = vector_arg(&func_arg(selection, 1)?)?;
-                let k = match func_arg(selection, 2)? {
-                    Expr::Literal(Value::Int(n)) if n > 0 => n as usize,
+                let pred = index_pred
+                    .as_ref()
+                    .ok_or_else(|| Error::Plan("expected a function predicate".into()))?;
+                let vector = vector_arg(func_arg(pred, 1)?)?;
+                let k = match func_arg(pred, 2)? {
+                    Expr::Literal(Value::Int(n)) if *n > 0 => *n as usize,
                     _ => return Err(Error::Type("knn k must be a positive integer".into())),
                 };
-                store
-                    .search_knn(&def.name, name, &vector, k, snapshot, own)?
-                    .into_iter()
-                    .map(|(row, _)| row)
-                    .collect()
+                let hits = if let Some(expr) = residual.as_ref() {
+                    let residual_filter = |row: &Row| -> Result<bool> {
+                        eval_bool(expr, &row_to_rec(&def.name, &def.columns, row))
+                    };
+                    store.search_knn(
+                        &def.name,
+                        name,
+                        &vector,
+                        k,
+                        snapshot,
+                        own,
+                        Some(&residual_filter),
+                    )?
+                } else {
+                    store.search_knn(&def.name, name, &vector, k, snapshot, own, None)?
+                };
+                hits.into_iter().map(|(row, _)| row).collect()
             }
             IndexMethod::Btree => {
                 let (col, lit) = selection
@@ -582,7 +613,7 @@ fn eval_func(name: &str, args: &[Expr], rec: &Rec) -> Result<Value> {
             Some(Value::Null) => Ok(Value::Null),
             _ => Err(Error::Type("abs needs a number".into())),
         },
-        "search" => {
+        "search" | "search_any" => {
             let text = match values.first() {
                 Some(Value::Text(s)) => s.clone(),
                 Some(Value::Null) => return Ok(Value::Bool(false)),
@@ -592,7 +623,12 @@ fn eval_func(name: &str, args: &[Expr], rec: &Rec) -> Result<Value> {
                 Some(Value::Text(s)) => s.clone(),
                 _ => return Err(Error::Type("search needs a query string".into())),
             };
-            Ok(Value::Bool(text_matches(&text, &query)))
+            let matched = if name == "search_any" {
+                text_matches_any(&text, &query)
+            } else {
+                text_matches(&text, &query)
+            };
+            Ok(Value::Bool(matched))
         }
         "knn" => Ok(Value::Bool(true)),
         other if planner::is_agg(other) => Err(Error::Plan(format!("{other} is an aggregate"))),
@@ -666,15 +702,17 @@ fn table_def(store: &dyn Store, name: &str) -> Result<crate::types::TableDef> {
         .ok_or(Error::NotFound)
 }
 
+fn row_to_rec(table: &str, columns: &[ColumnDef], row: &Row) -> Rec {
+    Rec {
+        table: table.to_string(),
+        names: columns.iter().map(|c| c.name.clone()).collect(),
+        values: row.values.clone(),
+        rid: row.rid,
+    }
+}
+
 fn rows_to_recs(table: &str, columns: &[ColumnDef], rows: &[Row]) -> Vec<Rec> {
-    rows.iter()
-        .map(|row| Rec {
-            table: table.to_string(),
-            names: columns.iter().map(|c| c.name.clone()).collect(),
-            values: row.values.clone(),
-            rid: row.rid,
-        })
-        .collect()
+    rows.iter().map(|row| row_to_rec(table, columns, row)).collect()
 }
 
 fn lookup(rec: &Rec, table: Option<&str>, name: &str) -> Result<Value> {
@@ -918,11 +956,26 @@ fn like(text: &str, pattern: &str) -> bool {
 }
 
 fn text_matches(text: &str, query: &str) -> bool {
-    let hay = text.to_ascii_lowercase();
-    query
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .all(|term| hay.contains(&term.to_ascii_lowercase()))
+    let Some((doc, terms)) = tokenized_pair(text, query) else {
+        return false;
+    };
+    terms.iter().all(|term| doc.iter().any(|tok| tok == term))
+}
+
+fn text_matches_any(text: &str, query: &str) -> bool {
+    let Some((doc, terms)) = tokenized_pair(text, query) else {
+        return false;
+    };
+    terms.iter().any(|term| doc.iter().any(|tok| tok == term))
+}
+
+fn tokenized_pair(text: &str, query: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let terms = crate::inverted::tokenize(query);
+    // `Iterator::all` on an empty query is true and would match every row.
+    if terms.is_empty() {
+        return None;
+    }
+    Some((crate::inverted::tokenize(text), terms))
 }
 
 fn literal_text(expr: &Expr) -> Result<String> {
@@ -940,15 +993,15 @@ fn vector_arg(expr: &Expr) -> Result<Vec<f32>> {
     }
 }
 
-fn func_arg(selection: Option<&Expr>, idx: usize) -> Result<Expr> {
-    match selection {
-        Some(Expr::Func { args, .. }) => args.get(idx).cloned().ok_or_else(|| Error::Plan("missing function argument".into())),
+fn func_arg(expr: &Expr, idx: usize) -> Result<&Expr> {
+    match expr {
+        Expr::Func { args, .. } => args.get(idx).ok_or_else(|| Error::Plan("missing function argument".into())),
         _ => Err(Error::Plan("expected a function predicate".into())),
     }
 }
 
 fn is_index_only(expr: &Expr) -> bool {
-    matches!(expr, Expr::Func { name, .. } if name == "search" || name == "knn")
+    matches!(expr, Expr::Func { name, .. } if name == "search" || name == "search_any" || name == "knn")
 }
 
 fn strip_sentinels(items: &[SelectItem]) -> (bool, u64, Vec<SelectItem>) {
