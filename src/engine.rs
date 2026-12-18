@@ -351,6 +351,55 @@ impl Inner {
         }
         Ok(())
     }
+
+    fn exact_residual_knn(
+        &self,
+        table_name: &str,
+        table: &TableDef,
+        index: &IndexDef,
+        vector: &[f32],
+        k: usize,
+        snapshot: u64,
+        own: Option<u64>,
+        residual: &dyn Fn(&Row) -> Result<bool>,
+    ) -> Result<Vec<(Row, f32)>> {
+        let name = index.columns.first().ok_or_else(|| {
+            Error::Type("hnsw index requires one VECTOR column".into())
+        })?;
+        let idx = table
+            .columns
+            .iter()
+            .position(|c| &c.name == name)
+            .ok_or_else(|| Error::Plan(format!("unknown column {name}")))?;
+        let mut scored = Vec::new();
+        for row in self.scan_table(table_name, snapshot, own)? {
+            if !residual(&row)? {
+                continue;
+            }
+            let value = row.values.get(idx).cloned().unwrap_or(Value::Null);
+            if value.is_null() {
+                continue;
+            }
+            let Value::Vector(stored) = &value else {
+                return Err(Error::Type("hnsw index column is not a vector".into()));
+            };
+            if stored.len() != vector.len() {
+                return Err(Error::Type(format!(
+                    "vector dimension {} does not match index dimension {}",
+                    vector.len(),
+                    stored.len()
+                )));
+            }
+            scored.push((row, l2(vector, stored)));
+        }
+        scored.sort_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then(a.0.rid.page.cmp(&b.0.rid.page))
+                .then(a.0.rid.slot.cmp(&b.0.rid.slot))
+        });
+        scored.truncate(k);
+        Ok(scored)
+    }
 }
 
 impl Store for Inner {
@@ -480,12 +529,17 @@ impl Store for Inner {
         query: &str,
         snapshot: u64,
         own: Option<u64>,
+        any: bool,
     ) -> Result<Vec<(Row, f64)>> {
         let (_table, index) = self.find_index(table, index)?;
         if index.method != IndexMethod::Inverted {
             return Err(Error::Plan(format!("{} is not an inverted index", index.name)));
         }
-        let hits = InvertedIndex::search(self.pool(), PageId(index.root), query)?;
+        let hits = if any {
+            InvertedIndex::search_any(self.pool(), PageId(index.root), query)?
+        } else {
+            InvertedIndex::search(self.pool(), PageId(index.root), query)?
+        };
         let mut out = Vec::new();
         for (id, score) in hits {
             if let Some(row) = self.visible_row(id, snapshot, own)? {
@@ -504,38 +558,79 @@ impl Store for Inner {
         k: usize,
         snapshot: u64,
         own: Option<u64>,
+        residual: Option<&dyn Fn(&Row) -> Result<bool>>,
     ) -> Result<Vec<(Row, f32)>> {
-        let (_table, index) = self.find_index(table, index)?;
+        let (table_def, index) = self.find_index(table, index)?;
         if index.method != IndexMethod::Hnsw {
             return Err(Error::Plan(format!("{} is not an hnsw index", index.name)));
         }
-        // Indexes are add-only: DELETE/UPDATE leave the old RID in the graph
-        // until VACUUM rebuilds it. Search returns the k nearest index hits,
-        // so a deleted neighbor can fill the top slot and hide a live one.
-        // Overfetch and retry until k visible rows are collected or the index
-        // is exhausted. HNSW search already walks ef = max(64, k) candidates.
-        let mut fetch = k.max(1);
-        let mut out = Vec::new();
+        let Some(residual) = residual else {
+            // Indexes are add-only: DELETE/UPDATE leave the old RID in the graph
+            // until VACUUM rebuilds it. Search returns the k nearest index hits,
+            // so a deleted neighbor can fill the top slot and hide a live one.
+            // Overfetch and retry until k visible rows are collected or the index
+            // is exhausted. HNSW search already walks ef = max(64, k) candidates.
+            let mut fetch = k.max(1);
+            let mut out = Vec::new();
+            loop {
+                let hits = HnswIndex::search(self.pool(), PageId(index.root), vector, fetch)?;
+                out.clear();
+                for (id, dist) in &hits {
+                    if let Some(row) = self.visible_row(*id, snapshot, own)? {
+                        out.push((row, *dist));
+                        if out.len() == k {
+                            return Ok(out);
+                        }
+                    }
+                }
+                if hits.len() < fetch {
+                    return Ok(out);
+                }
+                let next = fetch.saturating_mul(2);
+                if next == fetch {
+                    return Ok(out);
+                }
+                fetch = next;
+            }
+        };
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        // A capped ANN window can miss the residual top-k when other rows are closer.
+        // Scan the heap and rank the filtered rows by exact L2.
+        let widened = 32usize.saturating_mul(k);
+        let card = table_def.row_count as usize;
+        let cap = if card == 0 {
+            widened
+        } else {
+            widened.min(card.max(k))
+        };
+        let mut fetch = k;
         loop {
             let hits = HnswIndex::search(self.pool(), PageId(index.root), vector, fetch)?;
-            out.clear();
+            let mut passed = Vec::new();
             for (id, dist) in &hits {
                 if let Some(row) = self.visible_row(*id, snapshot, own)? {
-                    out.push((row, *dist));
-                    if out.len() == k {
-                        return Ok(out);
+                    if residual(&row)? {
+                        passed.push((row, *dist));
                     }
                 }
             }
-            if hits.len() < fetch {
-                return Ok(out);
+            let exhausted = hits.len() < fetch;
+            if exhausted && passed.len() >= k {
+                passed.truncate(k);
+                return Ok(passed);
             }
-            let next = fetch.saturating_mul(2);
+            if exhausted || fetch >= cap {
+                break;
+            }
+            let next = fetch.saturating_mul(2).min(cap);
             if next == fetch {
-                return Ok(out);
+                break;
             }
             fetch = next;
         }
+        self.exact_residual_knn(table, &table_def, &index, vector, k, snapshot, own, residual)
     }
 
     fn scan_columnar(&self, table: &str, snapshot: u64, own_writes: bool) -> Result<Option<Vec<Row>>> {
@@ -1093,6 +1188,15 @@ fn read_live(pool: &BufferPool, id: Rid) -> Result<Option<DecodedTuple>> {
         Err(Error::NotFound) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn l2(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..a.len() {
+        let d = a[i] - b[i];
+        sum += d * d;
+    }
+    sum.sqrt()
 }
 
 fn project_cols(table: &TableDef, columns: &[String], values: &[Value]) -> Result<Vec<Value>> {

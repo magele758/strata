@@ -5,9 +5,12 @@
 //! (`Overflow`) are linked with `Page::next`. Every mutation is applied
 //! through `Pin::modify` so an open engine mutation group logs it.
 //!
-//! Tokenization splits on non-alphanumeric characters, lowercases, and
-//! drops empty tokens. Search is conjunctive: a query term with no
-//! posting yields an empty result.
+//! ASCII identifiers are split on non-alphanumeric characters, lowercased,
+//! and split on camelCase and acronym boundaries. CJK ideographs are
+//! unigrams plus adjacent bigrams. An empty query is not a match.
+//! `search` is conjunctive: a query term with no posting yields an empty
+//! result. `search_any` sums BM25 over terms that are in the dictionary
+//! and skips terms that are missing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -68,7 +71,9 @@ impl InvertedIndex {
         let mut tf = BTreeMap::<String, u32>::new();
         for token in tokens {
             let count = tf.entry(token).or_insert(0);
-            *count = count.checked_add(1).ok_or_else(|| limit("term frequency overflow"))?;
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| limit("term frequency overflow"))?;
         }
 
         let mut page = read_page(pool, root)?;
@@ -125,6 +130,19 @@ impl InvertedIndex {
     }
 
     pub fn search(pool: &BufferPool, root: PageId, query: &str) -> Result<Vec<(Rid, f64)>> {
+        Self::search_mode(pool, root, query, false)
+    }
+
+    pub fn search_any(pool: &BufferPool, root: PageId, query: &str) -> Result<Vec<(Rid, f64)>> {
+        Self::search_mode(pool, root, query, true)
+    }
+
+    fn search_mode(
+        pool: &BufferPool,
+        root: PageId,
+        query: &str,
+        any: bool,
+    ) -> Result<Vec<(Rid, f64)>> {
         let page = read_page(pool, root)?;
         check_root(&page)?;
         let meta = read_meta(&page)?;
@@ -138,8 +156,12 @@ impl InvertedIndex {
         for term in &terms {
             match dict.get(term) {
                 Some(id) => wanted.push(*id),
+                None if any => {}
                 None => return Ok(Vec::new()),
             }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
         }
 
         let doclens = load_doclens(pool, meta.doclen_head)?;
@@ -165,8 +187,14 @@ impl InvertedIndex {
         };
         let mut acc: Option<HashMap<Rid, f64>> = None;
         for term_id in &wanted {
-            let list = by_term.get(term_id).map(|m| m.as_slice_pairs()).unwrap_or_default();
+            let list = by_term
+                .get(term_id)
+                .map(|m| m.as_slice_pairs())
+                .unwrap_or_default();
             if list.is_empty() {
+                if any {
+                    continue;
+                }
                 return Ok(Vec::new());
             }
             let df = list.len() as f64;
@@ -190,12 +218,20 @@ impl InvertedIndex {
             }
             acc = Some(match acc {
                 None => scores,
-                Some(prev) => prev
+                Some(prev) if !any => prev
                     .into_iter()
                     .filter_map(|(rid, score)| scores.get(&rid).map(|more| (rid, score + *more)))
                     .collect(),
+                Some(mut prev) => {
+                    for (rid, score) in scores {
+                        prev.entry(rid)
+                            .and_modify(|have| *have += score)
+                            .or_insert(score);
+                    }
+                    prev
+                }
             });
-            if acc.as_ref().is_some_and(|m| m.is_empty()) {
+            if !any && acc.as_ref().is_some_and(|m| m.is_empty()) {
                 return Ok(Vec::new());
             }
         }
@@ -236,22 +272,97 @@ impl Meta {
     }
 }
 
-fn tokenize(text: &str) -> Vec<String> {
+enum TokenRun {
+    Empty,
+    Cjk(Vec<char>),
+    Ascii(String),
+}
+
+pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut run = TokenRun::Empty;
     for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            for lower in ch.to_lowercase() {
-                cur.push(lower);
+        if is_cjk_ideograph(ch) {
+            if let TokenRun::Cjk(chars) = &mut run {
+                chars.push(ch);
+                continue;
             }
-        } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+            emit_run(
+                std::mem::replace(&mut run, TokenRun::Cjk(vec![ch])),
+                &mut out,
+            );
+        } else if ch.is_ascii_alphanumeric() {
+            if let TokenRun::Ascii(word) = &mut run {
+                word.push(ch);
+                continue;
+            }
+            emit_run(
+                std::mem::replace(&mut run, TokenRun::Ascii(ch.to_string())),
+                &mut out,
+            );
+        } else {
+            emit_run(std::mem::replace(&mut run, TokenRun::Empty), &mut out);
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
+    emit_run(run, &mut out);
     out
+}
+
+fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn emit_run(run: TokenRun, out: &mut Vec<String>) {
+    match run {
+        TokenRun::Empty => {}
+        TokenRun::Cjk(chars) => {
+            for ch in &chars {
+                out.push(ch.to_string());
+            }
+            for pair in chars.windows(2) {
+                let mut gram = String::new();
+                gram.push(pair[0]);
+                gram.push(pair[1]);
+                out.push(gram);
+            }
+        }
+        TokenRun::Ascii(word) => split_ascii_ident(&word, out),
+    }
+}
+
+fn split_ascii_ident(word: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let cur = chars[i];
+        let next_is_lower = chars
+            .get(i + 1)
+            .is_some_and(|next| next.is_ascii_lowercase());
+        let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_digit() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_is_lower);
+        if boundary {
+            push_ascii_lower(&chars[start..i], out);
+            start = i;
+        }
+    }
+    push_ascii_lower(&chars[start..], out);
+}
+
+fn push_ascii_lower(chars: &[char], out: &mut Vec<String>) {
+    if chars.is_empty() {
+        return;
+    }
+    let mut piece: String = chars.iter().collect();
+    piece.make_ascii_lowercase();
+    out.push(piece);
 }
 
 fn query_terms(text: &str) -> Vec<String> {

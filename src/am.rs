@@ -39,6 +39,7 @@ pub trait Store {
         query: &str,
         snapshot: u64,
         own: Option<u64>,
+        any: bool,
     ) -> Result<Vec<(Row, f64)>>;
     fn search_knn(
         &self,
@@ -48,6 +49,7 @@ pub trait Store {
         k: usize,
         snapshot: u64,
         own: Option<u64>,
+        residual: Option<&dyn Fn(&Row) -> Result<bool>>,
     ) -> Result<Vec<(Row, f32)>>;
     fn scan_columnar(
         &self,
